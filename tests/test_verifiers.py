@@ -8,6 +8,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
+import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -138,6 +139,27 @@ class TestVerifiers(unittest.TestCase):
       lp.write_text(json.dumps(ledger), encoding="utf-8")
       rep_miss = verify_audit.run_audit(lp, d)
       self.assertFalse(rep_miss["ok"])
+
+  def test_pillar4_zip_deep_audit_and_phase_budget(self):
+    with tempfile.TemporaryDirectory() as td:
+      d = pathlib.Path(td)
+      good_zip = d / "submission_good.zip"
+      with zipfile.ZipFile(good_zip, "w") as zf:
+        zf.writestr("calc.json", '{"load_kn": 120.5}')
+        zf.writestr("schedule.csv", "id,val\n1,10\n2,20\n")
+      self.assertTrue(verify_audit.audit_file(good_zip)["ok"])
+
+      bad_zip = d / "submission_bad.zip"
+      with zipfile.ZipFile(bad_zip, "w") as zf:
+        zf.writestr("broken.json", "{not valid json")
+      rep_bad = verify_audit.audit_file(bad_zip)
+      self.assertFalse(rep_bad["ok"])
+      self.assertEqual(rep_bad["error"], "zip_inner_audit_failed")
+
+    # Verify Phase A wall-clock budget reservation
+    self.assertEqual(harness.compute_phase_a_stop_before(300), harness.STOP_BEFORE_SEC)
+    self.assertEqual(harness.compute_phase_a_stop_before(1800), 450)
+    self.assertEqual(harness.compute_phase_a_stop_before(21600), 2700)
 
   def test_harness_install_verifiers(self):
     written: dict[str, bytes] = {}

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Pillar 4: Primal-Dual Constraint Margin & Deliverable Integrity Audit.
 
-Verifies that every deliverable declared in `/tmp/spec_ledger.json` exists, is
-non-empty, parses cleanly with zero Excel formula errors, and checks hard
-constraint margins / tight binding constraints before termination.
+Verifies that every deliverable declared in `/tmp/spec_ledger.json` (or
+discovered in the workspace) exists, is non-empty, parses cleanly with zero
+Excel formula errors or un-evaluated cached formula values, inspects nested
+`.zip` archives (`submission.zip`), and checks hard constraint margins / tight
+binding constraints before termination.
 """
 
 from __future__ import annotations
@@ -13,12 +15,50 @@ import csv
 import json
 import pathlib
 import sys
+import tempfile
+import zipfile
 from typing import Any
 
 EXCEL_ERRORS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!")
 
 
-def audit_file(path: pathlib.Path) -> dict[str, Any]:
+def _audit_xlsx(path: pathlib.Path, info: dict[str, Any]) -> None:
+  try:
+    import openpyxl  # type: ignore
+  except ImportError:
+    info["note"] = "openpyxl_not_installed"
+    return
+
+  wb_val = openpyxl.load_workbook(path, data_only=True)
+  wb_f = openpyxl.load_workbook(path, data_only=False)
+  bad_cells: list[str] = []
+  uneval_cells: list[str] = []
+  for sname in wb_val.sheetnames:
+    ws_v = wb_val[sname]
+    ws_f = wb_f[sname]
+    for r_idx, (row_v, row_f) in enumerate(
+        zip(ws_v.iter_rows(values_only=True), ws_f.iter_rows(values_only=True)), 1
+    ):
+      for c_idx, (val, raw) in enumerate(zip(row_v, row_f), 1):
+        if isinstance(val, str) and any(err in val for err in EXCEL_ERRORS):
+          bad_cells.append(f"{sname}!R{r_idx}C{c_idx}:{val}")
+        elif isinstance(raw, str) and raw.startswith("=") and val is None:
+          uneval_cells.append(f"{sname}!R{r_idx}C{c_idx}:{raw[:40]}")
+  info["sheets"] = len(wb_val.sheetnames)
+  if bad_cells:
+    info["ok"] = False
+    info["error"] = "excel_formula_errors"
+    info["bad_cells"] = bad_cells[:20]
+  if uneval_cells:
+    info["ok"] = False
+    info["error"] = (
+        info.get("error", "") + "+excel_unevaluated_formulas"
+    ).lstrip("+")
+    info["unevaluated_formula_count"] = len(uneval_cells)
+    info["unevaluated_samples"] = uneval_cells[:15]
+
+
+def audit_file(path: pathlib.Path, depth: int = 0) -> dict[str, Any]:
   if not path.exists():
     return {"path": str(path), "ok": False, "error": "missing"}
   size = path.stat().st_size
@@ -38,24 +78,35 @@ def audit_file(path: pathlib.Path) -> dict[str, Any]:
         info["ok"] = False
         info["error"] = "csv_too_short"
     elif suf in (".xlsx", ".xlsm"):
-      try:
-        import openpyxl  # type: ignore
-
-        wb = openpyxl.load_workbook(path, data_only=True)
-        bad_cells = []
-        for sname in wb.sheetnames:
-          ws = wb[sname]
-          for r_idx, row in enumerate(ws.iter_rows(values_only=True), 1):
-            for c_idx, val in enumerate(row, 1):
-              if isinstance(val, str) and any(err in val for err in EXCEL_ERRORS):
-                bad_cells.append(f"{sname}!R{r_idx}C{c_idx}:{val}")
-        info["sheets"] = len(wb.sheetnames)
-        if bad_cells:
+      _audit_xlsx(path, info)
+    elif suf == ".zip" and depth < 2:
+      with zipfile.ZipFile(path, "r") as zf:
+        bad_member = zf.testzip()
+        if bad_member is not None:
           info["ok"] = False
-          info["error"] = "excel_formula_errors"
-          info["bad_cells"] = bad_cells[:20]
-      except ImportError:
-        info["note"] = "openpyxl_not_installed"
+          info["error"] = f"corrupt_zip_member:{bad_member}"
+          return info
+        members = [m for m in zf.infolist() if not m.is_dir()]
+        info["zip_members"] = len(members)
+        if not members:
+          info["ok"] = False
+          info["error"] = "empty_zip"
+          return info
+        inner_reports: list[dict[str, Any]] = []
+        with tempfile.TemporaryDirectory(prefix="ple-zip-") as td:
+          zf.extractall(td)
+          troot = pathlib.Path(td)
+          for m in members[:50]:
+            mp = troot / m.filename
+            if mp.is_file():
+              rep = audit_file(mp, depth=depth + 1)
+              rep["path"] = m.filename
+              inner_reports.append(rep)
+        failed_inner = [r for r in inner_reports if not r.get("ok")]
+        if failed_inner:
+          info["ok"] = False
+          info["error"] = "zip_inner_audit_failed"
+          info["failed_members"] = failed_inner[:15]
     elif suf == ".pdf":
       try:
         import pypdf  # type: ignore
@@ -142,8 +193,12 @@ def main(argv: list[str] | None = None) -> int:
   ap = argparse.ArgumentParser(description="Audit deliverables & primal-dual safety margins.")
   ap.add_argument("--ledger", default="/tmp/spec_ledger.json")
   ap.add_argument("--workdir", default=".")
+  ap.add_argument("--file", default="", help="Audit a single file or .zip archive directly.")
   args = ap.parse_args(argv)
-  report = run_audit(pathlib.Path(args.ledger), pathlib.Path(args.workdir))
+  if args.file:
+    report = audit_file(pathlib.Path(args.file))
+  else:
+    report = run_audit(pathlib.Path(args.ledger), pathlib.Path(args.workdir))
   print(json.dumps(report, indent=2))
   return 0 if report.get("ok") else 1
 

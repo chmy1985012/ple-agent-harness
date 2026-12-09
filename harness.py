@@ -39,6 +39,7 @@ import pathlib
 import shutil
 import subprocess
 import tempfile
+import time
 from typing import Any
 
 import taskbridge
@@ -91,13 +92,38 @@ NOTE = (
     "3. CONSTRAINED OPTIMIZATION & EARLY DELIVERABLE WRITE (by 65% of budget):"
     " Optimize design parameters while inspecting binding constraint margins."
     " Write complete, properly formatted deliverables to the exact requested"
-    " paths by 65% of the budget, then refine.\n"
+    " paths by 65% of the budget, then refine. CRITICAL FOR EXCEL (`.xlsx`):"
+    " `openpyxl` leaves formula cached values as `None` when read with"
+    " `data_only=True`; if you generate `.xlsx` with formulas, recalculate with"
+    " `libreoffice --headless --convert-to xlsx` (if installed) or write exact"
+    " computed numeric values so graders never read blank cells.\n"
     "4. ADVERSARIAL SELF-AUDIT (final 20% of budget): Run `verify_ledger.py` and"
-    " `verify_audit.py` against `/tmp/spec_ledger.json` and fix every failing"
-    " file, Excel formula error, predicate, or tight/violated safety margin."
-    " Finish well before timeout with a concise summary listing every verified"
-    " deliverable path and key metric.\n"
+    " `verify_audit.py` against `/tmp/spec_ledger.json` (which also audits"
+    " nested `.zip` archives and Excel formula caches) and fix every failing"
+    " file, formula, predicate, or tight/violated safety margin. Finish well"
+    " before timeout with a concise summary listing every verified deliverable"
+    " path and key metric.\n"
     "{preflight_block}"
+)
+
+
+REPAIR_PROMPT_TEMPLATE = (
+    "CRITICAL RECOVERY & REPAIR PHASE ({rem_min} minutes remaining before hard timeout).\n\n"
+    "An automated deterministic audit ran immediately after the primary solve pass and"
+    " detected UNRESOLVED ISSUES that would cause a severe score penalty or 0.000 score:\n"
+    "```json\n{audit_json}\n```\n\n"
+    "INSTRUCTIONS FOR THIS RECOVERY PASS:\n"
+    "1. DO NOT restart open-ended exploration. Inspect what is already on disk (`ls -la`,"
+    " `/tmp`, `output/`) and immediately resolve EVERY issue listed in the audit above.\n"
+    "2. If `changed_files` is empty or deliverables are missing, write complete, verified"
+    " deliverables to the EXACT paths requested by the original task instruction NOW.\n"
+    "3. If Excel workbooks have `#REF!/#DIV/0!` or `excel_unevaluated_formulas`, fix"
+    " formulas and recalculate cached values via LibreOffice or write explicit numeric values.\n"
+    "4. If packing `submission.zip`, verify every required member is inside and passes"
+    " `python3 /tmp/ple_verifiers/verify_audit.py --file <path>`.\n"
+    "5. Re-run `python3 /tmp/ple_verifiers/verify_audit.py --ledger /tmp/spec_ledger.json --workdir .`"
+    " before finishing, and end with a concise summary listing every deliverable path.\n\n"
+    "ORIGINAL TASK INSTRUCTION:\n{instruction}"
 )
 
 
@@ -124,37 +150,103 @@ async def install_verifiers(session: taskbridge.Session) -> None:
     await session.log(f"install_verifiers skipped: {exc}")
 
 
-async def preflight_scan(session: taskbridge.Session) -> str:
-  """Runs a fast read-only container inventory before the first model turn."""
+async def preflight_scan(session: taskbridge.Session) -> tuple[str, dict[str, float]]:
+  """Runs a fast read-only container inventory before Turn 1 and snapshots mtimes."""
   cmd = (
       "python3 -c '"
-      "import os, importlib.util; "
+      "import json, os, shutil, importlib.util; "
       "w = os.getcwd(); "
-      "files = []; "
+      "files = []; snap = {}; "
       "for r, ds, fs in os.walk(w): "
       "  ds[:] = [d for d in sorted(ds) if not d.startswith(\".\") and d != \"node_modules\"]; "
       "  for f in sorted(fs): "
       "    p = os.path.join(r, f); "
       "    rel = os.path.relpath(p, w); "
-      "    try: sz = os.path.getsize(p) "
-      "    except OSError: sz = -1 "
-      "    files.append((rel, sz)); "
-      "    if len(files) >= 80: break "
-      "  if len(files) >= 80: break "
+      "    try: st = os.stat(p); sz, mt = st.st_size, round(st.st_mtime, 2) "
+      "    except OSError: sz, mt = -1, 0.0 "
+      "    snap[rel] = mt; files.append((rel, sz)); "
+      "    if len(files) >= 120: break "
+      "  if len(files) >= 120: break "
       "pkgs = [p for p in (\"numpy\",\"scipy\",\"sympy\",\"pandas\",\"openpyxl\",\"pypdf\",\"fitz\",\"ezdxf\",\"ifcopenshell\",\"cvxpy\",\"ortools\") if importlib.util.find_spec(p)]; "
-      "print(\"FILES:\", len(files)); "
-      "for rel, sz in files[:50]: print(f\"  {rel} ({sz} B)\"); "
-      "print(\"PY_PKGS:\", \", \".join(pkgs))"
+      "bins = [b for b in (\"libreoffice\",\"soffice\",\"pdftoppm\",\"gs\") if shutil.which(b)]; "
+      "print(json.dumps({\"count\": len(files), \"files\": files[:50], \"pkgs\": pkgs, \"bins\": bins, \"snap\": snap}))"
       "'"
   )
   try:
     res = await session.exec(cmd, timeout_sec=15)
-    out = (res.get("output") or "").strip()
-    if out:
-      return "\nPRE-FLIGHT WORKSPACE INVENTORY (auto-scanned):\n" + out[:3000]
+    raw = (res.get("output") or "").strip()
+    if raw:
+      data = json.loads(raw.splitlines()[-1])
+      lines = [f"FILES: {data.get('count', 0)}"]
+      for rel, sz in data.get("files") or []:
+        lines.append(f"  {rel} ({sz} B)")
+      lines.append("PY_PKGS: " + ", ".join(data.get("pkgs") or []))
+      if data.get("bins"):
+        lines.append("SYSTEM_BINS: " + ", ".join(data.get("bins") or []))
+      block = "\nPRE-FLIGHT WORKSPACE INVENTORY (auto-scanned):\n" + "\n".join(lines)[:3000]
+      return block, dict(data.get("snap") or {})
   except Exception as exc:
     await session.log(f"preflight_scan skipped: {exc}")
-  return ""
+  return "", {}
+
+
+async def run_deterministic_audit(
+    session: taskbridge.Session, baseline_snap: dict[str, float]
+) -> dict[str, Any]:
+  """Phase B: Zero-token deterministic audit of deliverables, zips, Excel formulas & predicates."""
+  snap_json = json.dumps(baseline_snap)
+  script = (
+      "import json, os, pathlib, subprocess, sys; "
+      f"base = json.loads({snap_json!r}); "
+      "w = pathlib.Path(os.getcwd()); "
+      "changed = []; "
+      "for r, ds, fs in os.walk(w): "
+      "  ds[:] = [d for d in sorted(ds) if not d.startswith('.') and d != 'node_modules']; "
+      "  for f in sorted(fs): "
+      "    p = pathlib.Path(r) / f; "
+      "    rel = str(p.relative_to(w)); "
+      "    try: mt = round(p.stat().st_mtime, 2) "
+      "    except OSError: continue "
+      "    if rel not in base or mt > float(base.get(rel, 0.0)) + 0.5: "
+      "      changed.append(rel); "
+      "report = {'changed_files': changed[:40], 'ledger_audit': None, 'ledger_predicates': None, 'direct_audits': []}; "
+      "lp = pathlib.Path('/tmp/spec_ledger.json'); "
+      "if lp.is_file(): "
+      "  p1 = subprocess.run([sys.executable, '/tmp/ple_verifiers/verify_audit.py', '--ledger', str(lp), '--workdir', str(w)], capture_output=True, text=True); "
+      "  p2 = subprocess.run([sys.executable, '/tmp/ple_verifiers/verify_ledger.py', '--ledger', str(lp), '--workdir', str(w)], capture_output=True, text=True); "
+      "  try: report['ledger_audit'] = json.loads(p1.stdout) "
+      "  except Exception: report['ledger_audit'] = {'ok': False, 'raw': p1.stdout[-500:]}; "
+      "  try: report['ledger_predicates'] = json.loads(p2.stdout) "
+      "  except Exception: report['ledger_predicates'] = {'ok': False, 'raw': p2.stdout[-500:]}; "
+      "else: "
+      "  for rel in changed[:15]: "
+      "    if pathlib.Path(rel).suffix.lower() in ('.zip','.xlsx','.xlsm','.json','.csv','.pdf','.dxf'): "
+      "      p3 = subprocess.run([sys.executable, '/tmp/ple_verifiers/verify_audit.py', '--file', str(w / rel)], capture_output=True, text=True); "
+      "      try: report['direct_audits'].append(json.loads(p3.stdout)) "
+      "      except Exception: pass; "
+      "needs_repair = (len(changed) == 0); "
+      "if report['ledger_audit'] is not None and not report['ledger_audit'].get('ok', True): needs_repair = True; "
+      "if report['ledger_predicates'] is not None and not report['ledger_predicates'].get('ok', True): needs_repair = True; "
+      "if any(not d.get('ok', True) for d in report['direct_audits']): needs_repair = True; "
+      "report['needs_repair'] = needs_repair; "
+      "print(json.dumps(report))"
+  )
+  try:
+    res = await session.exec(f"python3 -c {json.dumps(script)}", timeout_sec=30)
+    raw = (res.get("output") or "").strip()
+    if raw:
+      return json.loads(raw.splitlines()[-1])
+  except Exception as exc:
+    await session.log(f"deterministic_audit skipped: {exc}")
+  return {"needs_repair": False, "changed_files": []}
+
+
+def compute_phase_a_stop_before(timeout_sec: int) -> int:
+  """Reserves 25% of wall-clock budget (5-45 min) for Phase B Audit + Phase C Repair."""
+  if timeout_sec < 900:
+    return STOP_BEFORE_SEC
+  reserve = int(timeout_sec * 0.25)
+  return max(300, min(2700, reserve))
 
 
 def provider() -> tuple[str, dict[str, Any]]:
@@ -348,8 +440,9 @@ async def solve(session: taskbridge.Session) -> str:
       name, model = await asyncio.to_thread(
           configure, agent_dir, relay, session, env
       )
+      t_start = time.monotonic()
       await install_verifiers(session)
-      preflight_block = await preflight_scan(session)
+      preflight_block, baseline_snap = await preflight_scan(session)
       timeout_sec = (
           getattr(session, "limits", {}).get("agent_timeout_sec", 21600)
           if isinstance(getattr(session, "limits", None), dict)
@@ -382,6 +475,7 @@ async def solve(session: taskbridge.Session) -> str:
           ),
       ]
       run = Run(session, model)
+      phase_a_stop = compute_phase_a_stop_before(int(timeout_sec))
       done = await taskbridge.run_process(
           argv,
           session,
@@ -389,9 +483,35 @@ async def solve(session: taskbridge.Session) -> str:
           cwd=str(work),
           on_line=run.on_line,
           stdin=session.instruction.encode(),
-          stop_before_sec=STOP_BEFORE_SEC,
+          stop_before_sec=phase_a_stop,
           log_prefix="pi: ",
       )
+
+      # Phase B: Deterministic zero-token audit gate
+      audit = await run_deterministic_audit(session, baseline_snap)
+      remaining_sec = int(timeout_sec - (time.monotonic() - t_start))
+      await session.log(
+          f"phase_b_audit: needs_repair={audit.get('needs_repair')} "
+          f"changed={len(audit.get('changed_files') or [])} rem_sec={remaining_sec}"
+      )
+
+      # Phase C: Targeted Repair Pass (only triggered if audit detects missing/broken deliverables)
+      if audit.get("needs_repair") and remaining_sec >= 180:
+        repair_msg = REPAIR_PROMPT_TEMPLATE.format(
+            rem_min=max(1, remaining_sec // 60),
+            audit_json=json.dumps(audit, indent=2)[:4000],
+            instruction=session.instruction,
+        )
+        done = await taskbridge.run_process(
+            argv,
+            session,
+            env=env,
+            cwd=str(work),
+            on_line=run.on_line,
+            stdin=repair_msg.encode(),
+            stop_before_sec=STOP_BEFORE_SEC,
+            log_prefix="pi-repair: ",
+        )
   if not run.replies:
     raise RuntimeError(
         f"pi exited with {done.code} before the model answered:"

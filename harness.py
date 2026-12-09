@@ -63,13 +63,98 @@ COMPAT = {
 # A model pi's catalog does not know gets these limits; tune them for yours.
 UNKNOWN_MODEL = {"input": ["text"], "contextWindow": 128000, "maxTokens": 16384}
 NOTE = (
-    "You are working on an engineering task. Your tools act on the task's Linux"
-    " container, whose working directory is {workdir}; it has no internet"
-    " access. Read the whole instruction and the files it points to, put every"
-    " deliverable exactly where and in the format the instruction asks, and"
-    " check what you wrote. When you are done, reply with a short summary of"
-    " what you delivered and where."
+    "You are a senior principal physical-engineering agent working in an isolated"
+    " Linux container whose working directory is {workdir} (no internet access;"
+    " total time budget: ~{budget_min} minutes).\n\n"
+    "PRE-INSTALLED DETERMINISTIC VERIFICATION TOOLS (in `/tmp/ple_verifiers/`):\n"
+    "- `python3 /tmp/ple_verifiers/verify_ledger.py --ledger /tmp/spec_ledger.json --workdir .`"
+    "  (evaluates declarative boolean predicates over CSV/JSON/Excel schedules & BOMs)\n"
+    "- `python3 /tmp/ple_verifiers/verify_physics.py convert|cross_check|invariance ...`"
+    "  (exact SI<->US unit conversions, dual-method <=1e-4 cross-checks, equilibrium/conservation)\n"
+    "- `python3 /tmp/ple_verifiers/verify_mep_graph.py <routing.json>`"
+    "  (exact 3D segment-to-segment & obstacle clearance + BFS source-to-sink topology check)\n"
+    "- `python3 /tmp/ple_verifiers/verify_audit.py --ledger /tmp/spec_ledger.json --workdir .`"
+    "  (audits deliverable existence, JSON/CSV/XLSX/PDF/DXF integrity & constraint margins)\n\n"
+    "FOLLOW THIS 4-PHASE VERIFIED ENGINEERING PROTOCOL STRICTLY:\n"
+    "1. SPECIFICATION & PREDICATE LEDGER (first 15% of budget): Read the entire"
+    " instruction and inspect every referenced file. Write `/tmp/spec_ledger.json`"
+    " listing: `deliverables` (exact paths), `constraints` (name, actual, limit,"
+    " sense), `predicates` (declarative rules over tables/BOMs), and `objective`.\n"
+    "2. DETERMINISTIC PARSING & PHYSICAL INVARIANCE: Never estimate or mentally"
+    " compute engineering numbers. Parse PDFs, spreadsheets, CSVs, and CAD/BIM"
+    " files (DXF/DWG/IFC/STEP) programmatically. Cross-check critical quantities"
+    " with TWO independent methods (`verify_physics.py cross_check` <= 1e-4) and"
+    " verify equilibrium/conservation balances (`verify_physics.py invariance`)."
+    " For any 3D routing/MEP/spatial layout task, export segment coordinates and"
+    " verify zero clashes and full source-to-sink connectivity with"
+    " `verify_mep_graph.py`.\n"
+    "3. CONSTRAINED OPTIMIZATION & EARLY DELIVERABLE WRITE (by 65% of budget):"
+    " Optimize design parameters while inspecting binding constraint margins."
+    " Write complete, properly formatted deliverables to the exact requested"
+    " paths by 65% of the budget, then refine.\n"
+    "4. ADVERSARIAL SELF-AUDIT (final 20% of budget): Run `verify_ledger.py` and"
+    " `verify_audit.py` against `/tmp/spec_ledger.json` and fix every failing"
+    " file, Excel formula error, predicate, or tight/violated safety margin."
+    " Finish well before timeout with a concise summary listing every verified"
+    " deliverable path and key metric.\n"
+    "{preflight_block}"
 )
+
+
+VERIFIER_FILES = (
+    "verify_ledger.py",
+    "verify_physics.py",
+    "verify_mep_graph.py",
+    "verify_audit.py",
+)
+
+
+async def install_verifiers(session: taskbridge.Session) -> None:
+  """Uploads pure-stdlib deterministic verification modules into `/tmp/ple_verifiers/`."""
+  vdir = HERE / "verifiers"
+  if not vdir.is_dir():
+    return
+  try:
+    await session.exec("mkdir -p /tmp/ple_verifiers", timeout_sec=10)
+    for fname in VERIFIER_FILES:
+      src = vdir / fname
+      if src.is_file():
+        await session.write_file(f"/tmp/ple_verifiers/{fname}", src.read_bytes())
+  except Exception as exc:
+    await session.log(f"install_verifiers skipped: {exc}")
+
+
+async def preflight_scan(session: taskbridge.Session) -> str:
+  """Runs a fast read-only container inventory before the first model turn."""
+  cmd = (
+      "python3 -c '"
+      "import os, importlib.util; "
+      "w = os.getcwd(); "
+      "files = []; "
+      "for r, ds, fs in os.walk(w): "
+      "  ds[:] = [d for d in sorted(ds) if not d.startswith(\".\") and d != \"node_modules\"]; "
+      "  for f in sorted(fs): "
+      "    p = os.path.join(r, f); "
+      "    rel = os.path.relpath(p, w); "
+      "    try: sz = os.path.getsize(p) "
+      "    except OSError: sz = -1 "
+      "    files.append((rel, sz)); "
+      "    if len(files) >= 80: break "
+      "  if len(files) >= 80: break "
+      "pkgs = [p for p in (\"numpy\",\"scipy\",\"sympy\",\"pandas\",\"openpyxl\",\"pypdf\",\"fitz\",\"ezdxf\",\"ifcopenshell\",\"cvxpy\",\"ortools\") if importlib.util.find_spec(p)]; "
+      "print(\"FILES:\", len(files)); "
+      "for rel, sz in files[:50]: print(f\"  {rel} ({sz} B)\"); "
+      "print(\"PY_PKGS:\", \", \".join(pkgs))"
+      "'"
+  )
+  try:
+    res = await session.exec(cmd, timeout_sec=15)
+    out = (res.get("output") or "").strip()
+    if out:
+      return "\nPRE-FLIGHT WORKSPACE INVENTORY (auto-scanned):\n" + out[:3000]
+  except Exception as exc:
+    await session.log(f"preflight_scan skipped: {exc}")
+  return ""
 
 
 def provider() -> tuple[str, dict[str, Any]]:
@@ -263,6 +348,14 @@ async def solve(session: taskbridge.Session) -> str:
       name, model = await asyncio.to_thread(
           configure, agent_dir, relay, session, env
       )
+      await install_verifiers(session)
+      preflight_block = await preflight_scan(session)
+      timeout_sec = (
+          getattr(session, "limits", {}).get("agent_timeout_sec", 21600)
+          if isinstance(getattr(session, "limits", None), dict)
+          else 21600
+      )
+      budget_min = max(1, int(timeout_sec // 60))
       argv = [
           PI,
           "--print",
@@ -282,7 +375,11 @@ async def solve(session: taskbridge.Session) -> str:
           "--thinking",
           THINKING,
           "--append-system-prompt",
-          NOTE.format(workdir=session.workdir),
+          NOTE.format(
+              workdir=session.workdir,
+              budget_min=budget_min,
+              preflight_block=preflight_block,
+          ),
       ]
       run = Run(session, model)
       done = await taskbridge.run_process(

@@ -1,61 +1,105 @@
 #!/usr/bin/env python3
-"""Pillar 4: Primal-Dual Constraint Margin & Deliverable Integrity Audit.
+"""Pillar 4: Primal-Dual Constraint Margin & Deep Deliverable Integrity Audit.
 
 Verifies that every deliverable declared in `/tmp/spec_ledger.json` (or
 discovered in the workspace) exists, is non-empty, parses cleanly with zero
-Excel formula errors or un-evaluated cached formula values, inspects nested
-`.zip` archives (`submission.zip`), and checks hard constraint margins / tight
-binding constraints before termination.
+Excel formula errors or un-evaluated cached formula values (even without
+`openpyxl` installed), checks constraint registers for cancelled/superseded
+document hygiene, validates `.docx` OOXML, `.ifc` STEP/IFC4 models, `.eml`
+RFC-5322 emails, `.py` scripts (syntax + non-stub check), and nested `.zip`
+archives (`submission.zip`), and checks hard constraint margins before finish.
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import csv
+import email
 import json
 import pathlib
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 import zipfile
 from typing import Any
 
 EXCEL_ERRORS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!")
+MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 
 
-def _audit_xlsx(path: pathlib.Path, info: dict[str, Any]) -> None:
-  try:
-    import openpyxl  # type: ignore
-  except ImportError:
-    info["note"] = "openpyxl_not_installed"
+def _audit_xlsx_stdlib(path: pathlib.Path, info: dict[str, Any]) -> None:
+  """Pure-stdlib OOXML `.xlsx` audit (works even if `openpyxl` is absent)."""
+  if not zipfile.is_zipfile(path):
+    info["ok"] = False
+    info["error"] = "xlsx_not_valid_zip"
     return
-
-  wb_val = openpyxl.load_workbook(path, data_only=True)
-  wb_f = openpyxl.load_workbook(path, data_only=False)
   bad_cells: list[str] = []
   uneval_cells: list[str] = []
-  for sname in wb_val.sheetnames:
-    ws_v = wb_val[sname]
-    ws_f = wb_f[sname]
-    for r_idx, (row_v, row_f) in enumerate(
-        zip(ws_v.iter_rows(values_only=True), ws_f.iter_rows(values_only=True)), 1
-    ):
-      for c_idx, (val, raw) in enumerate(zip(row_v, row_f), 1):
-        if isinstance(val, str) and any(err in val for err in EXCEL_ERRORS):
-          bad_cells.append(f"{sname}!R{r_idx}C{c_idx}:{val}")
-        elif isinstance(raw, str) and raw.startswith("=") and val is None:
-          uneval_cells.append(f"{sname}!R{r_idx}C{c_idx}:{raw[:40]}")
-  info["sheets"] = len(wb_val.sheetnames)
+  with zipfile.ZipFile(path, "r") as zf:
+    shared: list[str] = []
+    if "xl/sharedStrings.xml" in zf.namelist():
+      sroot = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+      for si in sroot.findall(f"{{{MAIN_NS}}}si"):
+        shared.append("".join(t.text or "" for t in si.iter(f"{{{MAIN_NS}}}t")))
+    sheets = sorted(
+        n for n in zf.namelist() if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")
+    )
+    info["sheets"] = len(sheets)
+    if not sheets:
+      info["ok"] = False
+      info["error"] = "xlsx_no_worksheets"
+      return
+    for spath in sheets:
+      sname = pathlib.Path(spath).stem
+      root = ET.fromstring(zf.read(spath))
+      for c in root.iter(f"{{{MAIN_NS}}}c"):
+        ref = c.attrib.get("r", "?")
+        ctype = c.attrib.get("t")
+        f_el = c.find(f"{{{MAIN_NS}}}f")
+        v_el = c.find(f"{{{MAIN_NS}}}v")
+        f_txt = (f_el.text or "").strip() if f_el is not None else ""
+        v_txt = v_el.text if v_el is not None else None
+        if ctype == "s" and v_txt is not None:
+          idx = int(v_txt)
+          val_str = shared[idx] if 0 <= idx < len(shared) else ""
+        else:
+          val_str = v_txt or ""
+        if ctype == "e" or any(err in val_str for err in EXCEL_ERRORS):
+          bad_cells.append(f"{sname}!{ref}:{val_str}")
+        elif f_el is not None and f_txt and (v_txt is None or v_txt == ""):
+          # Shared formula child cells (<f t="shared" si="..."/>) still require cached <v>!
+          uneval_cells.append(f"{sname}!{ref}:={f_txt[:40]}")
+        elif f_el is not None and f_el.attrib.get("t") == "shared" and (v_txt is None or v_txt == ""):
+          uneval_cells.append(f"{sname}!{ref}:=shared_formula")
+
   if bad_cells:
     info["ok"] = False
     info["error"] = "excel_formula_errors"
     info["bad_cells"] = bad_cells[:20]
   if uneval_cells:
     info["ok"] = False
-    info["error"] = (
-        info.get("error", "") + "+excel_unevaluated_formulas"
-    ).lstrip("+")
+    info["error"] = (info.get("error", "") + "+excel_unevaluated_formulas").lstrip("+")
     info["unevaluated_formula_count"] = len(uneval_cells)
     info["unevaluated_samples"] = uneval_cells[:15]
+
+
+def _maybe_audit_register(path: pathlib.Path, info: dict[str, Any]) -> None:
+  if "register" not in path.stem.lower():
+    return
+  try:
+    here = pathlib.Path(__file__).resolve().parent
+    if str(here) not in sys.path:
+      sys.path.insert(0, str(here))
+    import verify_register  # type: ignore
+
+    reg_rep = verify_register.audit_register(path)
+    info["register_hygiene"] = reg_rep
+    if not reg_rep.get("ok", True):
+      info["ok"] = False
+      info["error"] = (info.get("error", "") + "+register_hygiene_failed").lstrip("+")
+  except Exception as exc:
+    info["register_note"] = str(exc)
 
 
 def audit_file(path: pathlib.Path, depth: int = 0) -> dict[str, Any]:
@@ -77,8 +121,12 @@ def audit_file(path: pathlib.Path, depth: int = 0) -> dict[str, Any]:
       if len(rows) < 2:
         info["ok"] = False
         info["error"] = "csv_too_short"
+      else:
+        _maybe_audit_register(path, info)
     elif suf in (".xlsx", ".xlsm"):
-      _audit_xlsx(path, info)
+      _audit_xlsx_stdlib(path, info)
+      if info["ok"]:
+        _maybe_audit_register(path, info)
     elif suf == ".docx":
       if not zipfile.is_zipfile(path):
         info["ok"] = False
@@ -94,6 +142,25 @@ def audit_file(path: pathlib.Path, depth: int = 0) -> dict[str, Any]:
         if len(xml_bytes) < 64:
           info["ok"] = False
           info["error"] = "docx_empty_document_xml"
+    elif suf == ".ifc":
+      here = pathlib.Path(__file__).resolve().parent
+      if str(here) not in sys.path:
+        sys.path.insert(0, str(here))
+      import verify_mep_graph  # type: ignore
+
+      ifc_rep = verify_mep_graph.verify_ifc_file(path)
+      info.update({k: v for k, v in ifc_rep.items() if k != "path"})
+    elif suf == ".py":
+      src = path.read_text(encoding="utf-8")
+      ast.parse(src, filename=str(path))
+      if "submission stub was never replaced" in src:
+        info["ok"] = False
+        info["error"] = "python_unreplaced_submission_stub"
+    elif suf == ".eml":
+      msg = email.message_from_bytes(path.read_bytes())
+      if not (msg.get("Subject") or msg.get("To") or msg.get("From")):
+        info["ok"] = False
+        info["error"] = "eml_missing_rfc5322_headers"
     elif suf == ".zip" and depth < 2:
       with zipfile.ZipFile(path, "r") as zf:
         bad_member = zf.testzip()
@@ -111,7 +178,7 @@ def audit_file(path: pathlib.Path, depth: int = 0) -> dict[str, Any]:
         with tempfile.TemporaryDirectory(prefix="ple-zip-") as td:
           zf.extractall(td)
           troot = pathlib.Path(td)
-          for m in members[:50]:
+          for m in members[:60]:
             mp = troot / m.filename
             if mp.is_file():
               rep = audit_file(mp, depth=depth + 1)
@@ -123,6 +190,11 @@ def audit_file(path: pathlib.Path, depth: int = 0) -> dict[str, Any]:
           info["error"] = "zip_inner_audit_failed"
           info["failed_members"] = failed_inner[:15]
     elif suf == ".pdf":
+      raw_head = path.read_bytes()[:1024]
+      if not raw_head.startswith(b"%PDF-"):
+        info["ok"] = False
+        info["error"] = "not_valid_pdf_header"
+        return info
       try:
         import pypdf  # type: ignore
 
@@ -143,7 +215,10 @@ def audit_file(path: pathlib.Path, depth: int = 0) -> dict[str, Any]:
           info["ok"] = False
           info["error"] = "dxf_empty_modelspace"
       except ImportError:
-        info["note"] = "ezdxf_not_installed"
+        txt = path.read_text(encoding="utf-8", errors="replace")
+        if "ENTITIES" not in txt or "EOF" not in txt:
+          info["ok"] = False
+          info["error"] = "dxf_missing_entities_or_eof"
   except Exception as exc:
     info["ok"] = False
     info["error"] = str(exc)

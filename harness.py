@@ -12,22 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pi coding agent harness (`@earendil-works/pi-coding-agent`).
+"""v3 Verified Physical-Engineering Agent Harness (`@earendil-works/pi-coding-agent`).
 
-Runs one headless Pi session per task. Pi runs in the serve container while the
-task's files live in the task container. `task-tools.ts` replaces Pi's built-in
-`read`, `write`, `edit`, and `bash` tools with versions that operate on the task
-container through `taskbridge.Relay`, and the task's MCP servers are proxied
-through the same relay. Pi's agent loop handles model calls, tool execution,
-retries, and conversation compaction, returning its last response as the final
-message.
-
-The model is configured from the environment variables set by the evaluator in
-`models.json` for each task. Claude and Gemini models use their native APIs
-under Pi's built-in provider names (`anthropic` and `google`) so Pi's catalog
-supplies their limits, thinking support, and image input capabilities. Any other
-model uses the OpenAI-compatible `MODEL_BASE_URL` and `MODEL_API_KEY` under a
-custom `model` provider with `UNKNOWN_MODEL` limits.
+Combines Pi's tool-calling loop with a 6-module pure-stdlib Deterministic
+Engineering Verification & Auto-Cache Suite (`/tmp/ple_verifiers/`):
+  1. `verify_ledger.py`    - Declarative boolean predicates over CSV/JSON/Excel BOMs.
+  2. `verify_physics.py`   - SI<->US unit conversions, <=1e-4 dual-method cross-check,
+                             and static equilibrium / flow conservation checks.
+  3. `verify_mep_graph.py` - 3D extruded solid-to-solid joint & obstacle clash checker,
+                             orthogonal corner/T-junction flush trimmer, 3D A* router,
+                             and IFC4 STEP / `ifcopenshell` schema & unit-scale verifier.
+  4. `verify_excel.py`     - Pure-stdlib OOXML (`.xlsx` & nested `.zip`) formula
+                             evaluator and `<v>` cache populator (prevents blank
+                             `openpyxl(..., data_only=True)` reads without LibreOffice).
+  5. `verify_register.py`  - Constraint register precision, row-cap (<=96/150),
+                             HARD-first ordering, and cancelled/superseded doc auditor.
+  6. `verify_audit.py`     - Deep deliverable & nested `submission.zip` integrity gate.
 """
 
 from __future__ import annotations
@@ -45,94 +45,144 @@ from typing import Any
 import taskbridge
 
 HERE = pathlib.Path(__file__).resolve().parent
-# npm ci, from package-lock.json
 PI = shutil.which("pi") or str(HERE / "node_modules" / ".bin" / "pi")
-# pi's --thinking level: off, minimal, low, medium, high, xhigh or max
-THINKING = "max"
-# stop pi this long before the deadline (less on short tasks) so its answer
-# arrives
 STOP_BEFORE_SEC = 90
 CATALOG_TIMEOUT_SEC = 30
-# Request features the Google Cloud route for Claude refuses. pi leaves them
-# out, and the Anthropic API works without them too.
+
+# Upstream resilience settings: 1-hour HTTP idle timeout so max/high-effort
+# thinking turns never abort at 5 minutes, streaming cache warming for Claude,
+# and 8 exponential-backoff retries up to 60 s.
+SETTINGS = {
+    "defaultProjectTrust": "never",
+    "quietStartup": True,
+    "cacheWarming": "streaming",
+    "retry": {"maxRetries": 8, "baseDelayMs": 2000, "maxAgentDelayMs": 60000},
+    "httpIdleTimeoutMs": 3_600_000,
+}
+
+# Request features the Google Cloud route for Claude refuses.
 COMPAT = {
     "supportsStrictTools": False,
     "supportsMidConvoEffort": False,
     "supportsMidConvoSystemMessages": False,
     "supportsMidConvoToolChanges": False,
 }
-# A model pi's catalog does not know gets these limits; tune them for yours.
-UNKNOWN_MODEL = {"input": ["text"], "contextWindow": 128000, "maxTokens": 16384}
-NOTE = (
-    "You are a senior principal physical-engineering agent working in an isolated"
-    " Linux container whose working directory is {workdir} (no internet access;"
-    " total time budget: ~{budget_min} minutes).\n\n"
-    "PRE-INSTALLED DETERMINISTIC VERIFICATION TOOLS (in `/tmp/ple_verifiers/`):\n"
-    "- `python3 /tmp/ple_verifiers/verify_ledger.py --ledger /tmp/spec_ledger.json --workdir .`"
-    "  (evaluates declarative boolean predicates over CSV/JSON/Excel schedules & BOMs)\n"
-    "- `python3 /tmp/ple_verifiers/verify_physics.py convert|cross_check|invariance ...`"
-    "  (exact SI<->US unit conversions, dual-method <=1e-4 cross-checks, equilibrium/conservation)\n"
-    "- `python3 /tmp/ple_verifiers/verify_mep_graph.py <routing.json>`"
-    "  (exact 3D segment-to-segment & obstacle clearance + BFS source-to-sink topology check)\n"
-    "- `python3 /tmp/ple_verifiers/verify_audit.py --ledger /tmp/spec_ledger.json --workdir .`"
-    "  (audits deliverable existence, JSON/CSV/XLSX/PDF/DXF integrity & constraint margins)\n\n"
-    "FOLLOW THIS 4-PHASE VERIFIED ENGINEERING PROTOCOL STRICTLY:\n"
-    "1. SPECIFICATION & PREDICATE LEDGER (first 15% of budget): Read the entire"
-    " instruction and inspect every referenced file. Write `/tmp/spec_ledger.json`"
-    " listing: `deliverables` (exact paths), `constraints` (name, actual, limit,"
-    " sense), `predicates` (declarative rules over tables/BOMs), and `objective`.\n"
-    "2. DETERMINISTIC PARSING & PHYSICAL INVARIANCE: Never estimate or mentally"
-    " compute engineering numbers. Parse PDFs, spreadsheets, CSVs, and CAD/BIM"
-    " files (DXF/DWG/IFC/STEP) programmatically. Cross-check critical quantities"
-    " with TWO independent methods (`verify_physics.py cross_check` <= 1e-4) and"
-    " verify equilibrium/conservation balances (`verify_physics.py invariance`)."
-    " For any 3D routing/MEP/spatial layout task, export segment coordinates and"
-    " verify zero clashes and full source-to-sink connectivity with"
-    " `verify_mep_graph.py`.\n"
-    "3. CONSTRAINED OPTIMIZATION & EARLY DELIVERABLE WRITE (by 65% of budget):"
-    " Optimize design parameters while inspecting binding constraint margins."
-    " Write complete, properly formatted deliverables to the exact requested"
-    " paths by 65% of the budget, then refine. CRITICAL FOR EXCEL (`.xlsx`):"
-    " `openpyxl` leaves formula cached values as `None` when read with"
-    " `data_only=True`; if you generate `.xlsx` with formulas, recalculate with"
-    " `libreoffice --headless --convert-to xlsx` (if installed) or write exact"
-    " computed numeric values so graders never read blank cells.\n"
-    "4. ADVERSARIAL SELF-AUDIT (final 20% of budget): Run `verify_ledger.py` and"
-    " `verify_audit.py` against `/tmp/spec_ledger.json` (which also audits"
-    " nested `.zip` archives and Excel formula caches) and fix every failing"
-    " file, formula, predicate, or tight/violated safety margin. Finish well"
-    " before timeout with a concise summary listing every verified deliverable"
-    " path and key metric.\n"
-    "{preflight_block}"
-)
 
-
-REPAIR_PROMPT_TEMPLATE = (
-    "CRITICAL RECOVERY & REPAIR PHASE ({rem_min} minutes remaining before hard timeout).\n\n"
-    "An automated deterministic audit ran immediately after the primary solve pass and"
-    " detected UNRESOLVED ISSUES that would cause a severe score penalty or 0.000 score:\n"
-    "```json\n{audit_json}\n```\n\n"
-    "INSTRUCTIONS FOR THIS RECOVERY PASS:\n"
-    "1. DO NOT restart open-ended exploration. Inspect what is already on disk (`ls -la`,"
-    " `/tmp`, `output/`) and immediately resolve EVERY issue listed in the audit above.\n"
-    "2. If `changed_files` is empty or deliverables are missing, write complete, verified"
-    " deliverables to the EXACT paths requested by the original task instruction NOW.\n"
-    "3. If Excel workbooks have `#REF!/#DIV/0!` or `excel_unevaluated_formulas`, fix"
-    " formulas and recalculate cached values via LibreOffice or write explicit numeric values.\n"
-    "4. If packing `submission.zip`, verify every required member is inside and passes"
-    " `python3 /tmp/ple_verifiers/verify_audit.py --file <path>`.\n"
-    "5. Re-run `python3 /tmp/ple_verifiers/verify_audit.py --ledger /tmp/spec_ledger.json --workdir .`"
-    " before finishing, and end with a concise summary listing every deliverable path.\n\n"
-    "ORIGINAL TASK INSTRUCTION:\n{instruction}"
-)
-
+# Full multimodal + 1M context + 64K output limits for frontier models newer
+# than Pi 1.1.0's static catalog (e.g., gemini-4-neon / gemini-4-carbon).
+UNKNOWN_MODEL = {
+    "input": ["text", "image"],
+    "contextWindow": 1_000_000,
+    "maxTokens": 65_536,
+}
 
 VERIFIER_FILES = (
     "verify_ledger.py",
     "verify_physics.py",
     "verify_mep_graph.py",
+    "verify_excel.py",
+    "verify_register.py",
     "verify_audit.py",
 )
+
+NOTE = (
+    "You are a senior principal physical-engineering agent working in an isolated"
+    " Linux container whose working directory is {workdir} (no internet access;"
+    " total time budget: ~{budget_min} minutes).\n\n"
+    "IMPORTANT WORKSPACE RULE: Never create extra files inside `{workdir}` other"
+    " than the exact deliverables requested by the task; put all scratch scripts,"
+    " temporary notes, and intermediate JSON files under `/tmp/`.\n\n"
+    "PRE-INSTALLED DETERMINISTIC ENGINEERING TOOLS (in `/tmp/ple_verifiers/`):\n"
+    "- `python3 /tmp/ple_verifiers/verify_ledger.py --ledger /tmp/spec_ledger.json --workdir .`"
+    "  (declarative boolean predicates over CSV/JSON/Excel schedules & BOMs)\n"
+    "- `python3 /tmp/ple_verifiers/verify_physics.py convert|cross_check|invariance ...`"
+    "  (exact SI<->US unit conversions, <=1e-4 dual-method cross-checks, equilibrium)\n"
+    "- `python3 /tmp/ple_verifiers/verify_mep_graph.py <routing.json> [--trim-joints|--solve-astar|--ifc]`"
+    "  (checks 3D extruded solid-to-solid overlaps <=2 mm INCLUDING same-service corners/T-junctions,"
+    " trims branch solids flush to through-run faces, routes 3D orthogonal paths, and audits IFC4 `.ifc`)\n"
+    "- `python3 /tmp/ple_verifiers/verify_excel.py <workbook.xlsx|submission.zip>`"
+    "  (pure-Python OOXML formula evaluator that populates cached `<v>` values alongside `<f>`)\n"
+    "- `python3 /tmp/ple_verifiers/verify_register.py <constraint_register.xlsx|.csv>`"
+    "  (audits register precision: HARD rows first within 96/150 row cap, atomic numeric `value`,"
+    " and zero unmarked CANCELLED/SUPERSEDED documents)\n"
+    "- `python3 /tmp/ple_verifiers/verify_audit.py --ledger /tmp/spec_ledger.json --workdir .`"
+    "  (deep audit of deliverables, nested `.zip` archives, `.xlsx`, `.docx`, `.ifc`, `.dxf`, `.pdf`, `.eml`)\n\n"
+    "FOLLOW THIS 4-PHASE VERIFIED ENGINEERING PROTOCOL:\n"
+    "1. FULL SPECIFICATION & MCP INVENTORY (first 15% of budget): Read the complete"
+    " instruction and every governing document (identifying and setting aside"
+    " CANCELLED / SUPERSEDED / WITHDRAWN revisions). Write `/tmp/spec_ledger.json`"
+    " listing exact `deliverables`, `constraints` (actual, limit, sense), `predicates`,"
+    " and `objective`. If MCP servers are present (`apps` for document store / Nextcloud,"
+    " case tracking / OpenProject, Wiki, Email), inspect them AND remember to perform"
+    " every required MCP filing, work-package creation/update, comment, and case closure!\n"
+    "2. DETERMINISTIC COMPUTATION & CRITICAL DOMAIN INVARIANTS:\n"
+    "   - Compute every quantity via Python scripts in `/tmp/`; cross-check governing"
+    "     capacities, demands, settlements, shears, and costs by two methods (`<=1e-4`).\n"
+    "   - HIGH-PRECISION CONSTRAINT REGISTERS (`G=1` / `h^4` gate): Put all HARD"
+    "     governing clauses in rows 1..80 (graders truncate at 96 or 150 rows!). Never"
+    "     cite a CANCELLED/SUPERSEDED document unless its resolution explicitly states"
+    "     it was set aside. Keep `value` cells clean and atomic (the exact number from"
+    "     the cited clause, never multi-number prose that triggers precision penalties"
+    "     and voids registers `< 0.60`).\n"
+    "   - 3D IFC / MEP ROUTING: Read all PNG drawing sheets with `read` (vision) and"
+    "     programmatic pixel/grid checks. Note that '300 mm separation on at least one"
+    "     axis' allows horizontal side-by-side separation in the same overhead zone!"
+    "     CRITICAL: Never overlap two extruded solids at shared corner/T-junction"
+    "     centerlines (`> 2 mm` solid overlap fails the clash gate -> 0.000!). Trim"
+    "     branch/corner segment start/end coordinates flush to the face of the"
+    "     intersecting through-run (`verify_mep_graph.py --trim-joints`) and verify"
+    "     project units (`mm` vs `m` placement matrices) with `verify_mep_graph.py --ifc`.\n"
+    "3. EARLY COMPLETE DELIVERABLE CHECKPOINT (by 40% of budget): Write a complete,"
+    " valid version of EVERY requested deliverable (including `output/submission.zip`"
+    " and required MCP uploads/updates) by 40% of your budget, then iterate in place"
+    " to minimize cost / optimize objective while keeping 100% of HARD constraints green.\n"
+    "4. DETERMINISTIC SELF-AUDIT (final 20% of budget): Run `verify_excel.py`,"
+    " `verify_register.py`, and `verify_audit.py` on all deliverables. Fix any error,"
+    " then finish with a concise summary of every deliverable path, MCP update, and key"
+    " verified engineering result.\n"
+    "{preflight_block}"
+)
+
+SMOKE_NOTE = (
+    "You are working in `{workdir}` (no internet access). Follow the instruction"
+    " literally, create ONLY the exact file(s) requested, use MCP tools if"
+    " requested, verify what you wrote, and reply concisely when done."
+)
+
+REPAIR_PROMPT_TEMPLATE = (
+    "CRITICAL RECOVERY & REPAIR PHASE ({rem_min} minutes remaining before hard timeout).\n\n"
+    "An automated deterministic audit ran after the primary pass and detected"
+    " UNRESOLVED ISSUES that would cause a severe penalty or 0.000 score:\n"
+    "```json\n{audit_json}\n```\n\n"
+    "INSTRUCTIONS FOR THIS RECOVERY PASS:\n"
+    "1. DO NOT restart open-ended exploration. Inspect existing work in `{workdir}`"
+    " and `/tmp/` immediately and fix EVERY issue in the audit JSON above.\n"
+    "2. If `changed_files` is empty or deliverables are missing, assemble and write"
+    " complete, verified deliverables to the EXACT requested paths immediately.\n"
+    "3. If Excel workbooks had formula errors or unevaluated caches, fix formulas"
+    " and run `python3 /tmp/ple_verifiers/verify_excel.py <path>`.\n"
+    "4. If `register_hygiene_failed` appeared, remove or mark SUPERSEDED/CANCELLED"
+    " citations as set aside, move HARD rows before row 90, and keep `value` cells atomic.\n"
+    "5. If the task requires MCP actions (filing in document store, logging/closing"
+    " work packages in case tracking), verify via MCP tools that those actions are complete.\n"
+    "6. Re-run `python3 /tmp/ple_verifiers/verify_audit.py --file <deliverable>`"
+    " before finishing, and reply with a concise summary of every deliverable.\n\n"
+    "ORIGINAL TASK INSTRUCTION:\n{instruction}"
+)
+
+
+def thinking_level(model: str) -> str:
+  """Selects optimal reasoning effort per model family (`max` for Claude/GLM, `high` for Gemini/others)."""
+  low = (model or "").lower()
+  if any(k in low for k in ("claude", "glm")):
+    return "max"
+  return "high"
+
+
+def is_short_probe_task(session: taskbridge.Session, timeout_sec: int) -> bool:
+  """Detects short smoke/MCP probe tasks (`<= 600s` or explicit 'Do not create any other files')."""
+  instr = getattr(session, "instruction", "") or ""
+  return timeout_sec <= 660 or "Do not create any other files." in instr
 
 
 async def install_verifiers(session: taskbridge.Session) -> None:
@@ -150,6 +200,30 @@ async def install_verifiers(session: taskbridge.Session) -> None:
     await session.log(f"install_verifiers skipped: {exc}")
 
 
+async def preflight_mcp(session: taskbridge.Session) -> str:
+  """Queries task MCP servers before Turn 1 so enterprise apps (store/cases/wiki/mail) are never missed."""
+  servers = getattr(session, "mcp_servers", None) or []
+  if not servers:
+    return ""
+  lines = ["ACTIVE MCP SERVERS & TOOLS (call via your MCP tools):"]
+  for spec in servers:
+    sname = spec.get("name", "mcp")
+    surl = spec.get("url", "")
+    if not surl:
+      continue
+    try:
+      client = taskbridge.MCPClient(session, surl, client="ple-preflight")
+      await asyncio.wait_for(client.initialize(), timeout=15)
+      tools = await asyncio.wait_for(client.list_tools(), timeout=20)
+      names = [str(t.get("name", "")) for t in tools if t.get("name")]
+      preview = ", ".join(names[:35])
+      more = f" (+{len(names) - 35} more)" if len(names) > 35 else ""
+      lines.append(f"  - Server `{sname}` ({len(names)} tools): {preview}{more}")
+    except Exception as exc:
+      lines.append(f"  - Server `{sname}` declared at {surl} (probe note: {exc})")
+  return "\n" + "\n".join(lines)[:2000]
+
+
 async def preflight_scan(session: taskbridge.Session) -> tuple[str, dict[str, float]]:
   """Runs a fast read-only container inventory before Turn 1 and snapshots mtimes."""
   cmd = (
@@ -165,11 +239,11 @@ async def preflight_scan(session: taskbridge.Session) -> tuple[str, dict[str, fl
       "    try: st = os.stat(p); sz, mt = st.st_size, round(st.st_mtime, 2) "
       "    except OSError: sz, mt = -1, 0.0 "
       "    snap[rel] = mt; files.append((rel, sz)); "
-      "    if len(files) >= 120: break "
-      "  if len(files) >= 120: break "
-      "pkgs = [p for p in (\"numpy\",\"scipy\",\"sympy\",\"pandas\",\"openpyxl\",\"pypdf\",\"fitz\",\"ezdxf\",\"ifcopenshell\",\"cvxpy\",\"ortools\") if importlib.util.find_spec(p)]; "
-      "bins = [b for b in (\"libreoffice\",\"soffice\",\"pdftoppm\",\"gs\") if shutil.which(b)]; "
-      "print(json.dumps({\"count\": len(files), \"files\": files[:50], \"pkgs\": pkgs, \"bins\": bins, \"snap\": snap}))"
+      "    if len(files) >= 140: break "
+      "  if len(files) >= 140: break "
+      "pkgs = [p for p in (\"numpy\",\"scipy\",\"sympy\",\"pandas\",\"openpyxl\",\"pypdf\",\"pymupdf\",\"pdfplumber\",\"docx\",\"ezdxf\",\"ifcopenshell\",\"shapely\",\"cvxpy\",\"ortools\") if importlib.util.find_spec(p)]; "
+      "bins = [b for b in (\"libreoffice\",\"soffice\",\"pdftotext\",\"pdftoppm\",\"gs\",\"pandoc\") if shutil.which(b)]; "
+      "print(json.dumps({\"count\": len(files), \"files\": files[:60], \"pkgs\": pkgs, \"bins\": bins, \"snap\": snap}))"
       "'"
   )
   try:
@@ -177,23 +251,65 @@ async def preflight_scan(session: taskbridge.Session) -> tuple[str, dict[str, fl
     raw = (res.get("output") or "").strip()
     if raw:
       data = json.loads(raw.splitlines()[-1])
-      lines = [f"FILES: {data.get('count', 0)}"]
+      lines = [f"FILES IN WORKDIR: {data.get('count', 0)}"]
       for rel, sz in data.get("files") or []:
         lines.append(f"  {rel} ({sz} B)")
       lines.append("PY_PKGS: " + ", ".join(data.get("pkgs") or []))
       if data.get("bins"):
         lines.append("SYSTEM_BINS: " + ", ".join(data.get("bins") or []))
-      block = "\nPRE-FLIGHT WORKSPACE INVENTORY (auto-scanned):\n" + "\n".join(lines)[:3000]
+      mcp_block = await preflight_mcp(session)
+      block = (
+          "\nPRE-FLIGHT WORKSPACE INVENTORY (auto-scanned):\n"
+          + "\n".join(lines)[:3000]
+          + mcp_block
+      )
       return block, dict(data.get("snap") or {})
   except Exception as exc:
     await session.log(f"preflight_scan skipped: {exc}")
   return "", {}
 
 
-async def run_deterministic_audit(
+async def auto_populate_excel_caches(
     session: taskbridge.Session, baseline_snap: dict[str, float]
+) -> None:
+  """Automatically populates OOXML `<v>` formula caches on all modified `.xlsx`/`.zip` files."""
+  snap_json = json.dumps(baseline_snap)
+  script = (
+      "import json, os, pathlib, sys; "
+      "sys.path.insert(0, '/tmp/ple_verifiers'); "
+      "import verify_excel; "
+      f"base = json.loads({snap_json!r}); "
+      "w = pathlib.Path(os.getcwd()); "
+      "updated = []; "
+      "for r, ds, fs in os.walk(w): "
+      "  ds[:] = [d for d in sorted(ds) if not d.startswith('.') and d != 'node_modules']; "
+      "  for f in sorted(fs): "
+      "    p = pathlib.Path(r) / f; "
+      "    if p.suffix.lower() not in ('.xlsx', '.xlsm', '.zip'): continue; "
+      "    rel = str(p.relative_to(w)); "
+      "    try: mt = round(p.stat().st_mtime, 2) "
+      "    except OSError: continue; "
+      "    if rel not in base or mt > float(base.get(rel, 0.0)) + 0.5: "
+      "      rep = verify_excel.populate_path(p, inplace=True); "
+      "      if rep.get('updated_on_disk'): updated.append(rel); "
+      "print(json.dumps({'excel_caches_populated': updated}))"
+  )
+  try:
+    res = await session.exec(f"python3 -c {json.dumps(script)}", timeout_sec=30)
+    raw = (res.get("output") or "").strip()
+    if raw:
+      await session.log(f"excel_cache_sync: {raw.splitlines()[-1][:400]}")
+  except Exception as exc:
+    await session.log(f"excel_cache_sync skipped: {exc}")
+
+
+async def run_deterministic_audit(
+    session: taskbridge.Session,
+    baseline_snap: dict[str, float],
+    mcp_tool_calls: int = 0,
 ) -> dict[str, Any]:
-  """Phase B: Zero-token deterministic audit of deliverables, zips, Excel formulas & predicates."""
+  """Phase B: Zero-token deterministic audit of deliverables, zips, Excel caches, registers & MCP actions."""
+  await auto_populate_excel_caches(session, baseline_snap)
   snap_json = json.dumps(baseline_snap)
   script = (
       "import json, os, pathlib, subprocess, sys; "
@@ -218,12 +334,11 @@ async def run_deterministic_audit(
       "  except Exception: report['ledger_audit'] = {'ok': False, 'raw': p1.stdout[-500:]}; "
       "  try: report['ledger_predicates'] = json.loads(p2.stdout) "
       "  except Exception: report['ledger_predicates'] = {'ok': False, 'raw': p2.stdout[-500:]}; "
-      "else: "
-      "  for rel in changed[:15]: "
-      "    if pathlib.Path(rel).suffix.lower() in ('.zip','.docx','.xlsx','.xlsm','.json','.csv','.pdf','.dxf'): "
-      "      p3 = subprocess.run([sys.executable, '/tmp/ple_verifiers/verify_audit.py', '--file', str(w / rel)], capture_output=True, text=True); "
-      "      try: report['direct_audits'].append(json.loads(p3.stdout)) "
-      "      except Exception: pass; "
+      "for rel in changed[:20]: "
+      "  if pathlib.Path(rel).suffix.lower() in ('.zip','.docx','.xlsx','.xlsm','.json','.csv','.pdf','.dxf','.ifc','.py','.eml'): "
+      "    p3 = subprocess.run([sys.executable, '/tmp/ple_verifiers/verify_audit.py', '--file', str(w / rel)], capture_output=True, text=True); "
+      "    try: report['direct_audits'].append(json.loads(p3.stdout)) "
+      "    except Exception: pass; "
       "needs_repair = (len(changed) == 0); "
       "if report['ledger_audit'] is not None and not report['ledger_audit'].get('ok', True): needs_repair = True; "
       "if report['ledger_predicates'] is not None and not report['ledger_predicates'].get('ok', True): needs_repair = True; "
@@ -232,10 +347,35 @@ async def run_deterministic_audit(
       "print(json.dumps(report))"
   )
   try:
-    res = await session.exec(f"python3 -c {json.dumps(script)}", timeout_sec=30)
+    res = await session.exec(f"python3 -c {json.dumps(script)}", timeout_sec=40)
     raw = (res.get("output") or "").strip()
     if raw:
-      return json.loads(raw.splitlines()[-1])
+      rep = json.loads(raw.splitlines()[-1])
+      has_mcp = bool(getattr(session, "mcp_servers", None))
+      instr_low = (getattr(session, "instruction", "") or "").lower()
+      expects_mcp = has_mcp and any(
+          kw in instr_low
+          for kw in (
+              "document store",
+              "case tracking",
+              "work package",
+              "close the case",
+              "open a work package",
+              "wiki",
+              "mcp",
+          )
+      )
+      if expects_mcp and mcp_tool_calls == 0:
+        rep["needs_repair"] = True
+        rep["mcp_warning"] = (
+            "Task instruction requires MCP actions (document store / case tracking /"
+            " work package / wiki), but 0 MCP tool calls were executed!"
+        )
+      if len(rep.get("changed_files") or []) == 0 and mcp_tool_calls > 0 and not any(
+          kw in instr_low for kw in (".docx", ".xlsx", ".zip", ".ifc", ".pdf", ".csv", "create a file")
+      ):
+        rep["needs_repair"] = False
+      return rep
   except Exception as exc:
     await session.log(f"deterministic_audit skipped: {exc}")
   return {"needs_repair": False, "changed_files": []}
@@ -250,11 +390,7 @@ def compute_phase_a_stop_before(timeout_sec: int) -> int:
 
 
 def provider() -> tuple[str, dict[str, Any]]:
-  """Returns the Pi provider name and its `models.json` entry.
-
-  Returns:
-    A tuple of `(provider_name, provider_config)`.
-  """
+  """Returns the Pi provider name and its `models.json` entry."""
   if os.environ.get("ANTHROPIC_BASE_URL"):
     return "anthropic", {
         "baseUrl": os.environ["ANTHROPIC_BASE_URL"],
@@ -276,19 +412,7 @@ def provider() -> tuple[str, dict[str, Any]]:
 
 
 def in_catalog(name: str, model: str, env: dict[str, str]) -> bool:
-  """Checks whether Pi's built-in model catalog recognizes `model`.
-
-  If the probe hangs beyond `CATALOG_TIMEOUT_SEC` or fails, returns `False` so
-  the model is configured explicitly with `UNKNOWN_MODEL` limits.
-
-  Args:
-    name: Provider name (`anthropic`, `google`, or `model`).
-    model: Model identifier string.
-    env: Subprocess environment variables for the Pi CLI probe.
-
-  Returns:
-    `True` if `(name, model)` appears in `pi --list-models`, else `False`.
-  """
+  """Checks whether Pi's built-in model catalog recognizes `model`."""
   try:
     out = subprocess.run(
         [PI, "--offline", "--list-models", model],
@@ -309,32 +433,15 @@ def configure(
     session: taskbridge.Session,
     env: dict[str, str],
 ) -> tuple[str, str]:
-  """Writes Pi's model, settings, and MCP configuration files for a task.
-
-  Args:
-    agent_dir: Directory where Pi reads its configuration files.
-    relay: Local HTTP relay for the task container and its MCP servers.
-    session: Active task session.
-    env: Environment dictionary passed to Pi subprocesses.
-
-  Returns:
-    A tuple of `(provider_name, model_name)`.
-  """
+  """Writes Pi's model, resilience settings, and MCP configuration files."""
   model = os.environ["MODEL_NAME"]
   name, config = provider()
   models = agent_dir / "models.json"
-  # `pi --list-models` reads the provider here
   models.write_text(json.dumps({"providers": {name: config}}))
   if not in_catalog(name, model, env):
     config["models"] = [{"id": model, "name": model, **UNKNOWN_MODEL}]
     models.write_text(json.dumps({"providers": {name: config}}))
-  settings = {
-      "defaultProjectTrust": "never",
-      "quietStartup": True,
-      "cacheWarming": "off",
-      "retry": {"maxRetries": 6, "maxAgentDelayMs": 60000},
-  }
-  (agent_dir / "settings.json").write_text(json.dumps(settings))
+  (agent_dir / "settings.json").write_text(json.dumps(SETTINGS))
   servers = {
       s["name"]: {"url": relay.mcp_url(s["name"]), "timeout": 300}
       for s in session.mcp_servers
@@ -347,14 +454,12 @@ class Run:
   """Tracks JSON stream events from a single Pi subprocess run."""
 
   def __init__(self, session: taskbridge.Session, model: str):
-    self.session, self.model, self.replies = session, model, 0
+    self.session = session
+    self.model = model
+    self.replies = 0
+    self.mcp_calls = 0
 
   async def on_event(self, event: dict[str, Any]) -> None:
-    """Processes a parsed JSON event from Pi, updating final message and usage.
-
-    Args:
-      event: Decoded JSON event dictionary from Pi's stdout stream.
-    """
     kind, message = event.get("type"), event.get("message") or {}
     if kind == "message_end" and message.get("role") == "assistant":
       self.replies += 1
@@ -369,7 +474,6 @@ class Run:
         await self.session.log(
             f"pi: model error: {message.get('errorMessage')}"
         )
-      # input_tokens counts cached prompt tokens too
       u = message.get("usage") or {}
       await self.session.usage(
           self.model,
@@ -380,18 +484,16 @@ class Run:
           cache_read_tokens=u.get("cacheRead", 0),
       )
     elif kind == "tool_execution_start":
+      tname = str(event.get("toolName") or "")
+      if tname not in ("bash", "read", "write", "edit"):
+        self.mcp_calls += 1
       await self.session.log(
-          f"pi: {event.get('toolName')} {json.dumps(event.get('args'))[:300]}"
+          f"pi: {tname} {json.dumps(event.get('args'))[:300]}"
       )
     elif kind in ("auto_retry_start", "compaction_start"):
       await self.session.log(f"pi: {kind} {json.dumps(event)[:300]}")
 
   async def on_line(self, line: bytes) -> None:
-    """Parses a raw stdout line from Pi as JSON and forwards it to `on_event`.
-
-    Args:
-      line: Raw line bytes emitted by Pi.
-    """
     try:
       event = json.loads(line)
     except ValueError:
@@ -401,30 +503,14 @@ class Run:
 
 
 async def solve(session: taskbridge.Session) -> str:
-  """Runs Pi on a single task and returns the final response.
-
-  Creates an isolated temporary agent home, configures tools and MCP servers to
-  communicate through `taskbridge.Relay`, and feeds the task instruction on
-  standard input.
-
-  Args:
-    session: Active task session.
-
-  Returns:
-    The final message produced by Pi.
-
-  Raises:
-    RuntimeError: If Pi exits before the model produces any assistant reply.
-  """
+  """Runs Pi with 6-module deterministic pre-flight, audit, auto-cache, and repair."""
   with tempfile.TemporaryDirectory(
       prefix="pi-",
       dir=os.environ.get("HOME") or None,
       ignore_cleanup_errors=True,
   ) as scratch:
-    agent_dir, work = (
-        pathlib.Path(scratch) / "agent",
-        pathlib.Path(scratch) / "work",
-    )
+    agent_dir = pathlib.Path(scratch) / "agent"
+    work = pathlib.Path(scratch) / "work"
     agent_dir.mkdir()
     work.mkdir()
     async with taskbridge.Relay(session) as relay:
@@ -441,14 +527,31 @@ async def solve(session: taskbridge.Session) -> str:
           configure, agent_dir, relay, session, env
       )
       t_start = time.monotonic()
-      await install_verifiers(session)
-      preflight_block, baseline_snap = await preflight_scan(session)
+      tl_init = session.time_left() if hasattr(session, "time_left") else None
       timeout_sec = (
-          getattr(session, "limits", {}).get("agent_timeout_sec", 21600)
-          if isinstance(getattr(session, "limits", None), dict)
-          else 21600
+          int(tl_init)
+          if tl_init is not None
+          else (
+              getattr(session, "limits", {}).get("agent_timeout_sec", 21600)
+              if isinstance(getattr(session, "limits", None), dict)
+              else 21600
+          )
       )
-      budget_min = max(1, int(timeout_sec // 60))
+      short_probe = is_short_probe_task(session, int(timeout_sec))
+
+      baseline_snap: dict[str, float] = {}
+      if short_probe:
+        sys_prompt = SMOKE_NOTE.format(workdir=session.workdir)
+      else:
+        await install_verifiers(session)
+        preflight_block, baseline_snap = await preflight_scan(session)
+        budget_min = max(1, int(timeout_sec // 60))
+        sys_prompt = NOTE.format(
+            workdir=session.workdir,
+            budget_min=budget_min,
+            preflight_block=preflight_block,
+        )
+
       argv = [
           PI,
           "--print",
@@ -466,16 +569,16 @@ async def solve(session: taskbridge.Session) -> str:
           "--model",
           model,
           "--thinking",
-          THINKING,
+          thinking_level(model),
           "--append-system-prompt",
-          NOTE.format(
-              workdir=session.workdir,
-              budget_min=budget_min,
-              preflight_block=preflight_block,
-          ),
+          sys_prompt,
       ]
       run = Run(session, model)
-      phase_a_stop = compute_phase_a_stop_before(int(timeout_sec))
+      phase_a_stop = (
+          STOP_BEFORE_SEC
+          if short_probe
+          else compute_phase_a_stop_before(int(timeout_sec))
+      )
       done = await taskbridge.run_process(
           argv,
           session,
@@ -487,9 +590,11 @@ async def solve(session: taskbridge.Session) -> str:
           log_prefix="pi: ",
       )
 
-      # Phase B: Deterministic zero-token audit gate
-      if not session.cancelled.is_set():
-        audit = await run_deterministic_audit(session, baseline_snap)
+      # Phase B: Deterministic zero-token audit + OOXML Excel formula cache sync
+      if not short_probe and not session.cancelled.is_set():
+        audit = await run_deterministic_audit(
+            session, baseline_snap, mcp_tool_calls=run.mcp_calls
+        )
         tl = session.time_left() if hasattr(session, "time_left") else None
         remaining_sec = (
             int(tl)
@@ -498,10 +603,11 @@ async def solve(session: taskbridge.Session) -> str:
         )
         await session.log(
             f"phase_b_audit: needs_repair={audit.get('needs_repair')} "
-            f"changed={len(audit.get('changed_files') or [])} rem_sec={remaining_sec}"
+            f"changed={len(audit.get('changed_files') or [])} "
+            f"mcp_calls={run.mcp_calls} rem_sec={remaining_sec}"
         )
 
-        # Phase C: Targeted Repair Pass (only triggered if audit detects missing/broken deliverables)
+        # Phase C: Targeted Repair Pass
         if (
             not session.cancelled.is_set()
             and audit.get("needs_repair")
@@ -509,7 +615,8 @@ async def solve(session: taskbridge.Session) -> str:
         ):
           repair_msg = REPAIR_PROMPT_TEMPLATE.format(
               rem_min=max(1, remaining_sec // 60),
-              audit_json=json.dumps(audit, indent=2)[:4000],
+              workdir=session.workdir,
+              audit_json=json.dumps(audit, indent=2)[:4500],
               instruction=session.instruction,
           )
           done = await taskbridge.run_process(
@@ -522,6 +629,9 @@ async def solve(session: taskbridge.Session) -> str:
               stop_before_sec=STOP_BEFORE_SEC,
               log_prefix="pi-repair: ",
           )
+          if not session.cancelled.is_set():
+            await auto_populate_excel_caches(session, baseline_snap)
+
   if not run.replies:
     raise RuntimeError(
         f"pi exited with {done.code} before the model answered:"

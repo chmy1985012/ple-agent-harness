@@ -13,8 +13,8 @@
 # limitations under the License.
 
 name: ple-verified-harness
-# Supports both google-cloud/claude-opus-5-5 and google-cloud/gemini-4-neon
-model_api: google-cloud/claude-opus-5-5
+# Stage-2 Pareto-optimal sponsored model (#1 on PLE dev & hidden test sets; also compatible with claude-opus-5-5)
+model_api: google-cloud/gemini-4-neon
 install: >-
   npm ci --prefix {src} --no-fund --no-audit
   && uv venv --python 3.12 /opt/harness/venv

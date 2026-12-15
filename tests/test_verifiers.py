@@ -20,6 +20,7 @@ import verify_audit  # noqa: E402
 import verify_excel  # noqa: E402
 import verify_ledger  # noqa: E402
 import verify_mep_graph  # noqa: E402
+import verify_optimize  # noqa: E402
 import verify_physics  # noqa: E402
 import verify_register  # noqa: E402
 
@@ -307,9 +308,54 @@ class TestVerifiers(unittest.TestCase):
     s = FakeSession()
     self.assertTrue(harness.is_short_probe_task(s, 600))
     asyncio.run(harness.install_verifiers(s))
-    self.assertEqual(len(written), 6)
+    self.assertEqual(len(written), 7)
     for fname in harness.VERIFIER_FILES:
       self.assertIn(f"/tmp/ple_verifiers/{fname}", written)
+
+  def test_module7_optimizer_and_docx_md_audit(self):
+    # 1. 20:1 Asymmetric Payoff Law: +1.7% cost ($5.5k on $340k) to eliminate hard risk -> ADOPT_ROBUST_DESIGN
+    tr = verify_optimize.evaluate_asymmetric_tradeoff(340_000, 345_500, hard_fail_prob=0.30)
+    self.assertEqual(tr["recommendation"], "ADOPT_ROBUST_DESIGN")
+    self.assertGreater(tr["expected_obj_robust"], tr["expected_obj_nominal"])
+
+    # 2. Global fixed-charge rig optimization (6 pads, max 3 pads/rig, $45k/rig)
+    fc = verify_optimize.solve_fixed_charge({
+        "resource": {"name": "RIG", "cost_per_unit": 45000, "max_items_per_unit": 3},
+        "items": [
+            {"id": "P1", "options": [{"name": "SPREAD", "cost": 120000, "uses_resource": False}, {"name": "PIERS", "cost": 80000, "uses_resource": True}]},
+            {"id": "P2", "options": [{"name": "SPREAD", "cost": 130000, "uses_resource": False}, {"name": "PIERS", "cost": 85000, "uses_resource": True}]},
+            {"id": "P3", "options": [{"name": "SPREAD", "cost": 35000, "uses_resource": False}, {"name": "PIERS", "cost": 55000, "uses_resource": True}]},
+            {"id": "P4", "options": [{"name": "SPREAD", "cost": 60000, "uses_resource": False}, {"name": "PIERS", "cost": 48000, "uses_resource": True}]},
+        ],
+    })
+    self.assertTrue(fc["ok"], fc)
+    self.assertEqual(fc["resource_units"], 1)
+    # P1(80k)+P2(85k)+P3(35k)+P4(48k) + 1 rig(45k) = 293,000
+    self.assertAlmostEqual(fc["total_cost"], 293000.0, places=2)
+
+    # 3. Utilization razor-thin warning (>0.96)
+    ut = verify_optimize.audit_utilization_margins([
+        {"name": "shear", "demand": 98.0, "capacity": 100.0},
+        {"name": "bearing", "demand": 75.0, "capacity": 100.0},
+    ])
+    self.assertTrue(ut["ok"])
+    self.assertEqual(len(ut["razor_thin_warnings"]), 1)
+
+    # 4. DOCX placeholder & Markdown invalid JSON fence detection
+    with tempfile.TemporaryDirectory() as td:
+      d = pathlib.Path(td)
+      bad_docx = d / "memo.docx"
+      with zipfile.ZipFile(bad_docx, "w") as zf:
+        zf.writestr("word/document.xml", "<w:document><w:body><w:p><w:r><w:t>Value: [INSERT VALUE HERE]</w:t></w:r></w:p></w:body></w:document>")
+      self.assertEqual(verify_audit.audit_file(bad_docx)["error"], "docx_unresolved_template_placeholders")
+
+      bad_md = d / "design_basis.md"
+      bad_md.write_text("```json\n{\"campus\": {\"cost\": 100,}}\n```\n", encoding="utf-8")
+      self.assertIn("md_invalid_json_fence", verify_audit.audit_file(bad_md)["error"])
+
+      good_md = d / "design_basis_ok.md"
+      good_md.write_text("```json\n{\"campus\": {\"cost\": 100}}\n```\nNarrative text.\n", encoding="utf-8")
+      self.assertTrue(verify_audit.audit_file(good_md)["ok"])
 
 
 if __name__ == "__main__":

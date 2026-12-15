@@ -36,6 +36,7 @@ import asyncio
 import json
 import os
 import pathlib
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -82,6 +83,7 @@ VERIFIER_FILES = (
     "verify_mep_graph.py",
     "verify_excel.py",
     "verify_register.py",
+    "verify_optimize.py",
     "verify_audit.py",
 )
 
@@ -105,6 +107,9 @@ NOTE = (
     "- `python3 /tmp/ple_verifiers/verify_register.py <constraint_register.xlsx|.csv>`"
     "  (audits register precision: HARD rows first within 96/150 row cap, atomic numeric `value`,"
     " and zero unmarked CANCELLED/SUPERSEDED documents)\n"
+    "- `python3 /tmp/ple_verifiers/verify_optimize.py fixed_charge|tradeoff|utilization ...`"
+    "  (exact global fixed-charge discrete optimizer, 20:1 asymmetric-payoff advisor for ambiguous"
+    " hard constraints under `0.4p + 0.6 G O'`, and <=0.96 utilization margin checker)\n"
     "- `python3 /tmp/ple_verifiers/verify_audit.py --ledger /tmp/spec_ledger.json --workdir .`"
     "  (deep audit of deliverables, nested `.zip` archives, `.xlsx`, `.docx`, `.ifc`, `.dxf`, `.pdf`, `.eml`)\n\n"
     "FOLLOW THIS 4-PHASE VERIFIED ENGINEERING PROTOCOL:\n"
@@ -132,10 +137,14 @@ NOTE = (
     "     branch/corner segment start/end coordinates flush to the face of the"
     "     intersecting through-run (`verify_mep_graph.py --trim-joints`) and verify"
     "     project units (`mm` vs `m` placement matrices) with `verify_mep_graph.py --ifc`.\n"
-    "3. EARLY COMPLETE DELIVERABLE CHECKPOINT (by 40% of budget): Write a complete,"
-    " valid version of EVERY requested deliverable (including `output/submission.zip`"
-    " and required MCP uploads/updates) by 40% of your budget, then iterate in place"
-    " to minimize cost / optimize objective while keeping 100% of HARD constraints green.\n"
+    "3. EARLY COMPLETE DELIVERABLE CHECKPOINT & 20:1 ASYMMETRIC PAYOFF LAW (by 40% of budget):"
+    " Write a complete, valid version of EVERY requested deliverable (including"
+    " `output/submission.zip` and required MCP uploads/updates) by 40% of your budget,"
+    " then globally optimize cost via `verify_optimize.py fixed_charge` (or `scipy.optimize.milp`)."
+    " CRITICAL ASYMMETRIC PAYOFF RULE: Under `0.4p + 0.6 G O'` / `0.4p^2 + 0.6 h^4 O`,"
+    " failing ONE hard constraint loses `-0.60`, whereas spending `+3-6%` extra cost to satisfy"
+    " an ambiguous load/hold-time/deflection case or keep utilization `<= 0.95` costs only `-0.02`!"
+    " NEVER gamble `G=0` to save `<8%` cost — adopt the robust compliant design every time.\n"
     "4. DETERMINISTIC SELF-AUDIT (final 20% of budget): Run `verify_excel.py`,"
     " `verify_register.py`, and `verify_audit.py` on all deliverables. Fix any error,"
     " then finish with a concise summary of every deliverable path, MCP update, and key"
@@ -226,26 +235,31 @@ async def preflight_mcp(session: taskbridge.Session) -> str:
 
 async def preflight_scan(session: taskbridge.Session) -> tuple[str, dict[str, float]]:
   """Runs a fast read-only container inventory before Turn 1 and snapshots mtimes."""
-  cmd = (
-      "python3 -c '"
-      "import json, os, shutil, importlib.util; "
-      "w = os.getcwd(); "
-      "files = []; snap = {}; "
-      "for r, ds, fs in os.walk(w): "
-      "  ds[:] = [d for d in sorted(ds) if not d.startswith(\".\") and d != \"node_modules\"]; "
-      "  for f in sorted(fs): "
-      "    p = os.path.join(r, f); "
-      "    rel = os.path.relpath(p, w); "
-      "    try: st = os.stat(p); sz, mt = st.st_size, round(st.st_mtime, 2) "
-      "    except OSError: sz, mt = -1, 0.0 "
-      "    snap[rel] = mt; files.append((rel, sz)); "
-      "    if len(files) >= 140: break "
-      "  if len(files) >= 140: break "
-      "pkgs = [p for p in (\"numpy\",\"scipy\",\"sympy\",\"pandas\",\"openpyxl\",\"pypdf\",\"pymupdf\",\"pdfplumber\",\"docx\",\"ezdxf\",\"ifcopenshell\",\"shapely\",\"cvxpy\",\"ortools\") if importlib.util.find_spec(p)]; "
-      "bins = [b for b in (\"libreoffice\",\"soffice\",\"pdftotext\",\"pdftoppm\",\"gs\",\"pandoc\") if shutil.which(b)]; "
-      "print(json.dumps({\"count\": len(files), \"files\": files[:60], \"pkgs\": pkgs, \"bins\": bins, \"snap\": snap}))"
-      "'"
-  )
+  py_script = "\n".join([
+      "import json, os, shutil, importlib.util",
+      "w = os.getcwd()",
+      "files, snap = [], {}",
+      "for r, ds, fs in os.walk(w):",
+      "  ds[:] = [d for d in sorted(ds) if not d.startswith('.') and d != 'node_modules']",
+      "  for f in sorted(fs):",
+      "    p = os.path.join(r, f)",
+      "    rel = os.path.relpath(p, w)",
+      "    try:",
+      "      st = os.stat(p)",
+      "      sz, mt = st.st_size, round(st.st_mtime, 2)",
+      "    except OSError:",
+      "      sz, mt = -1, 0.0",
+      "    snap[rel] = mt",
+      "    files.append((rel, sz))",
+      "    if len(files) >= 140:",
+      "      break",
+      "  if len(files) >= 140:",
+      "    break",
+      "pkgs = [p for p in ('numpy','scipy','sympy','pandas','openpyxl','pypdf','pymupdf','pdfplumber','docx','ezdxf','ifcopenshell','shapely','cvxpy','ortools') if importlib.util.find_spec(p)]",
+      "bins = [b for b in ('libreoffice','soffice','pdftotext','pdftoppm','gs','pandoc') if shutil.which(b)]",
+      "print(json.dumps({'count': len(files), 'files': files[:60], 'pkgs': pkgs, 'bins': bins, 'snap': snap}))",
+  ])
+  cmd = f"python3 -c {shlex.quote(py_script)}"
   try:
     res = await session.exec(cmd, timeout_sec=15)
     raw = (res.get("output") or "").strip()
@@ -274,28 +288,32 @@ async def auto_populate_excel_caches(
 ) -> None:
   """Automatically populates OOXML `<v>` formula caches on all modified `.xlsx`/`.zip` files."""
   snap_json = json.dumps(baseline_snap)
-  script = (
-      "import json, os, pathlib, sys; "
-      "sys.path.insert(0, '/tmp/ple_verifiers'); "
-      "import verify_excel; "
-      f"base = json.loads({snap_json!r}); "
-      "w = pathlib.Path(os.getcwd()); "
-      "updated = []; "
-      "for r, ds, fs in os.walk(w): "
-      "  ds[:] = [d for d in sorted(ds) if not d.startswith('.') and d != 'node_modules']; "
-      "  for f in sorted(fs): "
-      "    p = pathlib.Path(r) / f; "
-      "    if p.suffix.lower() not in ('.xlsx', '.xlsm', '.zip'): continue; "
-      "    rel = str(p.relative_to(w)); "
-      "    try: mt = round(p.stat().st_mtime, 2) "
-      "    except OSError: continue; "
-      "    if rel not in base or mt > float(base.get(rel, 0.0)) + 0.5: "
-      "      rep = verify_excel.populate_path(p, inplace=True); "
-      "      if rep.get('updated_on_disk'): updated.append(rel); "
-      "print(json.dumps({'excel_caches_populated': updated}))"
-  )
+  script = "\n".join([
+      "import json, os, pathlib, sys",
+      "sys.path.insert(0, '/tmp/ple_verifiers')",
+      "import verify_excel",
+      f"base = json.loads({snap_json!r})",
+      "w = pathlib.Path(os.getcwd())",
+      "updated = []",
+      "for r, ds, fs in os.walk(w):",
+      "  ds[:] = [d for d in sorted(ds) if not d.startswith('.') and d != 'node_modules']",
+      "  for f in sorted(fs):",
+      "    p = pathlib.Path(r) / f",
+      "    if p.suffix.lower() not in ('.xlsx', '.xlsm', '.zip'):",
+      "      continue",
+      "    rel = str(p.relative_to(w))",
+      "    try:",
+      "      mt = round(p.stat().st_mtime, 2)",
+      "    except OSError:",
+      "      continue",
+      "    if rel not in base or mt > float(base.get(rel, 0.0)) + 0.5:",
+      "      rep = verify_excel.populate_path(p, inplace=True)",
+      "      if rep.get('updated_on_disk'):",
+      "        updated.append(rel)",
+      "print(json.dumps({'excel_caches_populated': updated}))",
+  ])
   try:
-    res = await session.exec(f"python3 -c {json.dumps(script)}", timeout_sec=30)
+    res = await session.exec(f"python3 -c {shlex.quote(script)}", timeout_sec=30)
     raw = (res.get("output") or "").strip()
     if raw:
       await session.log(f"excel_cache_sync: {raw.splitlines()[-1][:400]}")
@@ -311,43 +329,54 @@ async def run_deterministic_audit(
   """Phase B: Zero-token deterministic audit of deliverables, zips, Excel caches, registers & MCP actions."""
   await auto_populate_excel_caches(session, baseline_snap)
   snap_json = json.dumps(baseline_snap)
-  script = (
-      "import json, os, pathlib, subprocess, sys; "
-      f"base = json.loads({snap_json!r}); "
-      "w = pathlib.Path(os.getcwd()); "
-      "changed = []; "
-      "for r, ds, fs in os.walk(w): "
-      "  ds[:] = [d for d in sorted(ds) if not d.startswith('.') and d != 'node_modules']; "
-      "  for f in sorted(fs): "
-      "    p = pathlib.Path(r) / f; "
-      "    rel = str(p.relative_to(w)); "
-      "    try: mt = round(p.stat().st_mtime, 2) "
-      "    except OSError: continue "
-      "    if rel not in base or mt > float(base.get(rel, 0.0)) + 0.5: "
-      "      changed.append(rel); "
-      "report = {'changed_files': changed[:40], 'ledger_audit': None, 'ledger_predicates': None, 'direct_audits': []}; "
-      "lp = pathlib.Path('/tmp/spec_ledger.json'); "
-      "if lp.is_file(): "
-      "  p1 = subprocess.run([sys.executable, '/tmp/ple_verifiers/verify_audit.py', '--ledger', str(lp), '--workdir', str(w)], capture_output=True, text=True); "
-      "  p2 = subprocess.run([sys.executable, '/tmp/ple_verifiers/verify_ledger.py', '--ledger', str(lp), '--workdir', str(w)], capture_output=True, text=True); "
-      "  try: report['ledger_audit'] = json.loads(p1.stdout) "
-      "  except Exception: report['ledger_audit'] = {'ok': False, 'raw': p1.stdout[-500:]}; "
-      "  try: report['ledger_predicates'] = json.loads(p2.stdout) "
-      "  except Exception: report['ledger_predicates'] = {'ok': False, 'raw': p2.stdout[-500:]}; "
-      "for rel in changed[:20]: "
-      "  if pathlib.Path(rel).suffix.lower() in ('.zip','.docx','.xlsx','.xlsm','.json','.csv','.pdf','.dxf','.ifc','.py','.eml'): "
-      "    p3 = subprocess.run([sys.executable, '/tmp/ple_verifiers/verify_audit.py', '--file', str(w / rel)], capture_output=True, text=True); "
-      "    try: report['direct_audits'].append(json.loads(p3.stdout)) "
-      "    except Exception: pass; "
-      "needs_repair = (len(changed) == 0); "
-      "if report['ledger_audit'] is not None and not report['ledger_audit'].get('ok', True): needs_repair = True; "
-      "if report['ledger_predicates'] is not None and not report['ledger_predicates'].get('ok', True): needs_repair = True; "
-      "if any(not d.get('ok', True) for d in report['direct_audits']): needs_repair = True; "
-      "report['needs_repair'] = needs_repair; "
-      "print(json.dumps(report))"
-  )
+  script = "\n".join([
+      "import json, os, pathlib, subprocess, sys",
+      f"base = json.loads({snap_json!r})",
+      "w = pathlib.Path(os.getcwd())",
+      "changed = []",
+      "for r, ds, fs in os.walk(w):",
+      "  ds[:] = [d for d in sorted(ds) if not d.startswith('.') and d != 'node_modules']",
+      "  for f in sorted(fs):",
+      "    p = pathlib.Path(r) / f",
+      "    rel = str(p.relative_to(w))",
+      "    try:",
+      "      mt = round(p.stat().st_mtime, 2)",
+      "    except OSError:",
+      "      continue",
+      "    if rel not in base or mt > float(base.get(rel, 0.0)) + 0.5:",
+      "      changed.append(rel)",
+      "report = {'changed_files': changed[:40], 'ledger_audit': None, 'ledger_predicates': None, 'direct_audits': []}",
+      "lp = pathlib.Path('/tmp/spec_ledger.json')",
+      "if lp.is_file():",
+      "  p1 = subprocess.run([sys.executable, '/tmp/ple_verifiers/verify_audit.py', '--ledger', str(lp), '--workdir', str(w)], capture_output=True, text=True)",
+      "  p2 = subprocess.run([sys.executable, '/tmp/ple_verifiers/verify_ledger.py', '--ledger', str(lp), '--workdir', str(w)], capture_output=True, text=True)",
+      "  try:",
+      "    report['ledger_audit'] = json.loads(p1.stdout)",
+      "  except Exception:",
+      "    report['ledger_audit'] = {'ok': False, 'raw': p1.stdout[-500:]}",
+      "  try:",
+      "    report['ledger_predicates'] = json.loads(p2.stdout)",
+      "  except Exception:",
+      "    report['ledger_predicates'] = {'ok': False, 'raw': p2.stdout[-500:]}",
+      "for rel in changed[:20]:",
+      "  if pathlib.Path(rel).suffix.lower() in ('.zip','.docx','.xlsx','.xlsm','.json','.csv','.pdf','.dxf','.ifc','.py','.eml','.md'):",
+      "    p3 = subprocess.run([sys.executable, '/tmp/ple_verifiers/verify_audit.py', '--file', str(w / rel)], capture_output=True, text=True)",
+      "    try:",
+      "      report['direct_audits'].append(json.loads(p3.stdout))",
+      "    except Exception:",
+      "      pass",
+      "needs_repair = (len(changed) == 0)",
+      "if report['ledger_audit'] is not None and not report['ledger_audit'].get('ok', True):",
+      "  needs_repair = True",
+      "if report['ledger_predicates'] is not None and not report['ledger_predicates'].get('ok', True):",
+      "  needs_repair = True",
+      "if any(not d.get('ok', True) for d in report['direct_audits']):",
+      "  needs_repair = True",
+      "report['needs_repair'] = needs_repair",
+      "print(json.dumps(report))",
+  ])
   try:
-    res = await session.exec(f"python3 -c {json.dumps(script)}", timeout_sec=40)
+    res = await session.exec(f"python3 -c {shlex.quote(script)}", timeout_sec=40)
     raw = (res.get("output") or "").strip()
     if raw:
       rep = json.loads(raw.splitlines()[-1])

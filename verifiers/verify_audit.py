@@ -18,6 +18,7 @@ import csv
 import email
 import json
 import pathlib
+import re
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
@@ -142,6 +143,35 @@ def audit_file(path: pathlib.Path, depth: int = 0) -> dict[str, Any]:
         if len(xml_bytes) < 64:
           info["ok"] = False
           info["error"] = "docx_empty_document_xml"
+          return info
+        plain_doc = re.sub(r"<[^>]+>", " ", xml_bytes.decode("utf-8", errors="ignore"))
+        placeholders = re.findall(
+            r"\[(?:INSERT|TBD|TODO|FILL|YOUR)[^\]]{0,40}\]|\b(?:TBD|FIXME|Lorem ipsum|XXXX)\b",
+            plain_doc,
+            re.I,
+        )
+        if placeholders:
+          info["ok"] = False
+          info["error"] = "docx_unresolved_template_placeholders"
+          info["placeholders"] = placeholders[:10]
+    elif suf == ".md":
+      md_txt = path.read_text(encoding="utf-8", errors="replace")
+      placeholders = re.findall(
+          r"\[(?:INSERT|TBD|TODO|FILL)[^\]]{0,40}\]|\b(?:Lorem ipsum|XXXX)\b",
+          md_txt,
+          re.I,
+      )
+      if placeholders:
+        info["ok"] = False
+        info["error"] = "md_unresolved_placeholders"
+        info["placeholders"] = placeholders[:10]
+      for idx_b, m_j in enumerate(re.finditer(r"```json\s*\n(.*?)\n```", md_txt, re.S)):
+        try:
+          json.loads(m_j.group(1))
+        except Exception as jexc:
+          info["ok"] = False
+          info["error"] = f"md_invalid_json_fence_{idx_b}:{jexc}"
+          break
     elif suf == ".ifc":
       here = pathlib.Path(__file__).resolve().parent
       if str(here) not in sys.path:
